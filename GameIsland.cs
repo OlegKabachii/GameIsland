@@ -19,7 +19,7 @@ class Island : Window
     class Game
     {
         public string Name, Id, Icon;
-        public long Played;
+        public long Played, Minutes;
         public string Uri
         {
             get
@@ -29,7 +29,375 @@ class Island : Window
         }
     }
 
-    static IEnumerable<Game> Library()
+    enum SortMode { Recent, Name, Playtime, Custom }
+    SortMode mode;
+    readonly HashSet<string> pinned = new HashSet<string>();
+    readonly List<string> order = new List<string>();
+    List<Game> library = new List<Game>();
+    readonly Forms.ToolStripMenuItem sortMenu = new Forms.ToolStripMenuItem("Сортування");
+    static readonly string settings = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GameIsland", "order.txt");
+
+    static void ReadPlaytime(string steam, List<Game> games)
+    {
+        var users = Path.Combine(steam, "userdata");
+        if (!Directory.Exists(users))
+        {
+            return;
+        }
+        try
+        {
+            var profiles = Directory.GetDirectories(users)
+                .Where(p => Regex.IsMatch(Path.GetFileName(p), "^[0-9]+$"))
+                .Select(p => Path.Combine(p, @"config\localconfig.vdf")).Where(File.Exists).ToArray();
+            if (profiles.Length == 0)
+            {
+                return;
+            }
+            var profile = profiles[0];
+            if (profiles.Length > 1)
+            {
+                var login = File.ReadAllText(Path.Combine(steam, @"config\loginusers.vdf"));
+                var match = Regex.Match(login, "\"([0-9]+)\"\\s*\\{[^{}]*\"MostRecent\"\\s*\"1\"");
+                ulong id;
+                if (!ulong.TryParse(match.Groups[1].Value, out id))
+                {
+                    return;
+                }
+                profile = Path.Combine(users, ((uint)id).ToString(), @"config\localconfig.vdf");
+            }
+            var apps = games.ToDictionary(g => g.Id);
+            var path = new List<string>();
+            string key = null;
+            foreach (var line in File.ReadLines(profile))
+            {
+                var text = line.Trim();
+                if (text == "{")
+                {
+                    path.Add(key ?? "");
+                    key = null;
+                }
+                else if (text == "}" && path.Count > 0)
+                {
+                    path.RemoveAt(path.Count - 1);
+                }
+                else if (text.StartsWith("\""))
+                {
+                    int end = text.IndexOf('"', 1);
+                    if (end < 1)
+                    {
+                        continue;
+                    }
+                    key = text.Substring(1, end - 1);
+                    Game game;
+                    long minutes;
+                    if (key == "Playtime" && path.Count >= 3 &&
+                        path[path.Count - 3].Equals("Steam", StringComparison.OrdinalIgnoreCase) &&
+                        path[path.Count - 2].Equals("apps", StringComparison.OrdinalIgnoreCase) &&
+                        apps.TryGetValue(path[path.Count - 1], out game) &&
+                        long.TryParse(text.Substring(end + 1).Trim().Trim('"'), out minutes))
+                    {
+                        game.Minutes = Math.Max(0, minutes);
+                    }
+                }
+            }
+        }
+        catch (IOException)
+        {
+            // Steam may be rewriting the profile.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Keep games available even when playtime cannot be read.
+        }
+    }
+
+    void LoadOrder()
+    {
+        try
+        {
+            if (!File.Exists(settings))
+            {
+                return;
+            }
+            var lines = File.ReadAllLines(settings);
+            if (lines.Length != 3 || !Enum.TryParse(lines[0], out mode) || !Enum.IsDefined(typeof(SortMode), mode))
+            {
+                mode = SortMode.Recent;
+                return;
+            }
+            pinned.UnionWith(lines[1].Split(',').Where(id => Regex.IsMatch(id, "^[0-9]+$")));
+            order.AddRange(lines[2].Split(',').Where(id => Regex.IsMatch(id, "^[0-9]+$")).Distinct());
+        }
+        catch (Exception)
+        {
+            tray.ShowBalloonTip(3000, Title, "Не вдалося прочитати порядок ігор.", Forms.ToolTipIcon.Warning);
+        }
+    }
+
+    void SaveOrder()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(settings));
+            var temp = settings + ".tmp";
+            File.WriteAllLines(temp, new[] { mode.ToString(), string.Join(",", pinned), string.Join(",", order) });
+            if (File.Exists(settings))
+            {
+                File.Replace(temp, settings, null);
+            }
+            else
+            {
+                File.Move(temp, settings);
+            }
+        }
+        catch (Exception)
+        {
+            tray.ShowBalloonTip(3000, Title, "Не вдалося зберегти порядок ігор.", Forms.ToolTipIcon.Warning);
+        }
+    }
+
+    List<Game> Sorted()
+    {
+        var first = library.OrderByDescending(g => pinned.Contains(g.Id));
+        switch (mode)
+        {
+            case SortMode.Custom:
+                var ranks = order.Select((id, index) => new { id, index }).ToDictionary(x => x.id, x => x.index);
+                first = first.ThenBy(g => ranks.ContainsKey(g.Id) ? ranks[g.Id] : int.MaxValue);
+                break;
+            case SortMode.Playtime:
+                first = first.ThenByDescending(g => g.Minutes);
+                break;
+            case SortMode.Recent:
+                first = first.ThenByDescending(g => g.Played);
+                break;
+        }
+        return first.ThenBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(g => g.Id).ToList();
+    }
+
+    void RenderOrder()
+    {
+        var games = Sorted();
+        if (mode == SortMode.Custom)
+        {
+            var added = games.Select(g => g.Id).Except(order).ToArray();
+            if (added.Length > 0)
+            {
+                order.AddRange(added);
+                SaveOrder();
+            }
+        }
+        for (int i = 0; i < sortMenu.DropDownItems.Count; i++)
+        {
+            ((Forms.ToolStripMenuItem)sortMenu.DropDownItems[i]).Checked = i == (int)mode;
+        }
+        double offset = scroll.HorizontalOffset;
+        row.Children.Clear();
+        foreach (var game in games)
+        {
+            AddGame(game);
+        }
+        if (opened)
+        {
+            Expand(true);
+            scroll.ScrollToHorizontalOffset(offset);
+        }
+    }
+
+    void SelectMode(SortMode value)
+    {
+        if (value == SortMode.Custom && order.Count == 0)
+        {
+            order.AddRange(Sorted().Select(g => g.Id));
+        }
+        mode = value;
+        SaveOrder();
+        RenderOrder();
+    }
+
+    void TogglePin(string id)
+    {
+        if (!pinned.Remove(id))
+        {
+            pinned.Add(id);
+        }
+        SaveOrder();
+        RenderOrder();
+    }
+
+    void SetupSorting(Forms.ContextMenuStrip menu)
+    {
+        LoadOrder();
+        string[] labels = { "Нещодавні", "За назвою (А–Я)", "За часом гри", "Власний порядок" };
+        for (int i = 0; i < labels.Length; i++)
+        {
+            var value = (SortMode)i;
+            var item = new Forms.ToolStripMenuItem(labels[i]) { Checked = mode == value };
+            item.Click += delegate
+            {
+                SelectMode(value);
+            };
+            sortMenu.DropDownItems.Add(item);
+        }
+        menu.Items.Add(sortMenu);
+        menu.Items.Add(new Forms.ToolStripSeparator());
+    }
+
+    Border held;
+    Point press;
+    int sourceIndex, dropIndex;
+    bool moving, pinMenuOpen;
+
+    void Reorder(int source, int dest)
+    {
+        var games = Sorted();
+        var game = games[source];
+        if (source == dest || pinned.Contains(game.Id) != pinned.Contains(games[dest].Id))
+        {
+            return;
+        }
+        games.RemoveAt(source);
+        games.Insert(dest, game);
+        var ids = games.Select(g => g.Id).ToList();
+        ids.AddRange(order.Except(ids).ToArray());
+        order.Clear();
+        order.AddRange(ids);
+        SelectMode(SortMode.Custom);
+    }
+
+    void Slide(Point point)
+    {
+        double delta = point.X - press.X;
+        if (!moving && Math.Abs(delta) < SystemParameters.MinimumHorizontalDragDistance)
+        {
+            return;
+        }
+        moving = true;
+        Panel.SetZIndex(held, 1);
+        ToolTipService.SetIsEnabled(held, false);
+        double width = held.Width;
+        int count = library.Count(g => pinned.Contains(g.Id));
+        int low = sourceIndex < count ? 0 : count;
+        int high = sourceIndex < count ? count - 1 : row.Children.Count - 1;
+        delta = Math.Max((low - sourceIndex) * width, Math.Min((high - sourceIndex) * width, delta));
+        ((TranslateTransform)held.Child.RenderTransform).X = delta;
+        int next = sourceIndex + (int)Math.Round(delta / width);
+        if (next == dropIndex)
+        {
+            return;
+        }
+        dropIndex = next;
+        for (int i = low; i <= high; i++)
+        {
+            if (i == sourceIndex)
+            {
+                continue;
+            }
+            var cell = (Border)row.Children[i];
+            double offset = i > sourceIndex && i <= next ? -width : i < sourceIndex && i >= next ? width : 0;
+            cell.Child.RenderTransform.BeginAnimation(TranslateTransform.XProperty,
+                new DoubleAnimation(offset, TimeSpan.FromMilliseconds(SystemParameters.ClientAreaAnimation ? 145 : 0))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                });
+        }
+    }
+
+    void EndPress(bool commit)
+    {
+        var cell = held;
+        held = null;
+        if (cell == null)
+        {
+            return;
+        }
+        cell.ReleaseMouseCapture();
+        if (moving)
+        {
+            moving = false;
+            if (commit && sourceIndex != dropIndex)
+            {
+                Reorder(sourceIndex, dropIndex);
+            }
+            else
+            {
+                RenderOrder();
+            }
+        }
+    }
+
+    void BindGame(Border cell, Border tile, Game game)
+    {
+        var group = new Grid { RenderTransform = new TranslateTransform() };
+        group.Children.Add(tile);
+        bool favorite = pinned.Contains(game.Id);
+        if (favorite)
+        {
+            group.Children.Add(new TextBlock
+            {
+                Text = "★", FontSize = 11, Foreground = Brushes.Gold, IsHitTestVisible = false,
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0,2,3,0)
+            });
+        }
+        cell.Child = group;
+        if (mode == SortMode.Playtime && game.Minutes > 0)
+        {
+            cell.ToolTip = game.Name + " · " + game.Minutes / 60 + " год " + game.Minutes % 60 + " хв";
+        }
+        var menu = new ContextMenu();
+        var pin = new MenuItem { Header = favorite ? "Відкріпити" : "Закріпити на початку" };
+        pin.Click += delegate
+        {
+            TogglePin(game.Id);
+        };
+        menu.Items.Add(pin);
+        menu.Opened += delegate
+        {
+            pinMenuOpen = true;
+        };
+        menu.Closed += delegate
+        {
+            pinMenuOpen = false;
+            away.Reset();
+        };
+        cell.ContextMenu = menu;
+        cell.MouseLeftButtonDown += (sender, e) =>
+        {
+            if (cell.CaptureMouse())
+            {
+                held = cell;
+                press = e.GetPosition(row);
+                sourceIndex = dropIndex = row.Children.IndexOf(cell);
+                e.Handled = true;
+            }
+        };
+        cell.MouseMove += (sender, e) =>
+        {
+            if (held == cell && e.LeftButton == MouseButtonState.Pressed)
+            {
+                Slide(e.GetPosition(row));
+            }
+        };
+        cell.LostMouseCapture += delegate
+        {
+            if (held == cell)
+            {
+                EndPress(false);
+            }
+        };
+    }
+
+    static List<Game> Library()
+    {
+        var steam = SteamPath();
+        var games = Installed(steam).GroupBy(g => g.Id).Select(g => g.First()).ToList();
+        ReadPlaytime(steam, games);
+        return games;
+    }
+
+    static string SteamPath()
     {
         var steam = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) + @"\Steam";
         try
@@ -40,6 +408,11 @@ class Island : Window
         catch (System.Security.SecurityException)
         {
         }
+        return steam;
+    }
+
+    static IEnumerable<Game> Installed(string steam)
+    {
         var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(steam) };
         var config = Path.Combine(steam, @"steamapps\libraryfolders.vdf");
         if (File.Exists(config))
@@ -212,7 +585,7 @@ class Island : Window
         }
         var cell = new Border
         {
-            Background = Brushes.Transparent, Child = tile, Cursor = Cursors.Hand, ToolTip = game.Name,
+            Background = Brushes.Transparent, Cursor = Cursors.Hand, ToolTip = game.Name,
             RenderTransformOrigin = new Point(.5,.5), RenderTransform = new MatrixTransform(),
             CornerRadius = new CornerRadius(5)
         };
@@ -230,8 +603,20 @@ class Island : Window
         };
         cell.MouseEnter += delegate { hover(true); };
         cell.MouseLeave += delegate { hover(false); };
+        BindGame(cell, tile, game);
         cell.MouseLeftButtonUp += delegate
         {
+            bool launchGame = false;
+            if (held == cell && !moving)
+            {
+                var point = Mouse.GetPosition(cell);
+                launchGame = new Rect(cell.RenderSize).Contains(point);
+            }
+            EndPress(true);
+            if (!launchGame)
+            {
+                return;
+            }
             try
             {
                 Process.Start(new ProcessStartInfo(game.Uri) { UseShellExecute = true });
@@ -319,10 +704,14 @@ class Island : Window
             var delay = System.Threading.Tasks.Task.Delay(manual ? 760 : 0);
             var games = await System.Threading.Tasks.Task.Run(() =>
             {
-                return Library().OrderByDescending(g => g.Played).ThenBy(g => g.Name).ToList();
+                return Library();
             });
             await delay;
-            var key = string.Join("|", games.Select(g => g.Id + g.Icon + g.Name));
+            if (held != null || pinMenuOpen)
+            {
+                return;
+            }
+            var key = string.Join("|", games.Select(g => g.Id + g.Icon + g.Name + "|" + g.Played + "|" + g.Minutes));
             if (!manual && key == signature)
             {
                 return;
@@ -330,13 +719,9 @@ class Island : Window
             signature = key;
             summary = games.Count == 0 ? "Ігор Steam не знайдено" : "Бібліотека Steam";
             caption.Text = summary;
-            row.Children.Clear();
             caption.Visibility = games.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            foreach (var game in games)
-            {
-                AddGame(game);
-            }
-            Expand(opened);
+            library = games;
+            RenderOrder();
         }
         catch (Exception ex)
         {
@@ -514,6 +899,20 @@ class Island : Window
 
     void Poll()
     {
+        if (held != null || pinMenuOpen)
+        {
+            away.Reset();
+            if (moving && held != null)
+            {
+                double x = Mouse.GetPosition(scroll).X;
+                if (x < 12 || x > scroll.ActualWidth - 12)
+                {
+                    scroll.ScrollToHorizontalOffset(scroll.HorizontalOffset + (x < 12 ? -12 : 12));
+                    Slide(Mouse.GetPosition(row));
+                }
+            }
+            return;
+        }
         var p = Forms.Cursor.Position;
         var bar = FindWindow("Shell_TrayWnd", null);
         RectPixels bounds;
@@ -647,10 +1046,12 @@ class Island : Window
         {
             if (e.Key == Key.Escape)
             {
+                EndPress(false);
                 Expand(false);
             }
         };
         var menu = new Forms.ContextMenuStrip();
+        SetupSorting(menu);
         menu.Items.Add("Оновити ігри", null, delegate { RefreshGames(true); });
         menu.Items.Add("Вийти", null, delegate { Close(); });
         tray.ContextMenuStrip = menu;
