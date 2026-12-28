@@ -330,7 +330,25 @@ class Island : Window
     void BindGame(Border cell, Border tile, Game game)
     {
         var group = new Grid { RenderTransform = new TranslateTransform() };
+        var highlight = new Border
+        {
+            Background = Brushes.White, CornerRadius = new CornerRadius(4),
+            Margin = new Thickness(2, 4, 2, 4), Opacity = 0, IsHitTestVisible = false
+        };
+        group.Children.Add(highlight);
         group.Children.Add(tile);
+        Action<double> fade = opacity =>
+        {
+            highlight.BeginAnimation(OpacityProperty, new DoubleAnimation(opacity, TimeSpan.FromMilliseconds(100)));
+        };
+        cell.MouseEnter += delegate
+        {
+            fade(.09);
+        };
+        cell.MouseLeave += delegate
+        {
+            fade(0);
+        };
         bool favorite = pinned.Contains(game.Id);
         if (favorite)
         {
@@ -360,7 +378,6 @@ class Island : Window
         menu.Closed += delegate
         {
             pinMenuOpen = false;
-            away.Reset();
         };
         cell.ContextMenu = menu;
         cell.MouseLeftButtonDown += (sender, e) =>
@@ -465,39 +482,35 @@ class Island : Window
     readonly ScrollViewer scroll = new ScrollViewer();
     bool opened;
 
-    readonly Stopwatch dwell = new Stopwatch();
-    readonly Stopwatch away = new Stopwatch();
     Rect button = Rect.Empty;
-    bool looking, blocked;
-    readonly Stopwatch retry = new Stopwatch();
 
+    Rect trayIcon = Rect.Empty;
     static readonly DependencyProperty RevealProperty = DependencyProperty.Register(
         "Reveal", typeof(double), typeof(Island), new PropertyMetadata(0.0, (sender, change) =>
         {
             ((Island)sender).DrawReveal((double)change.NewValue);
         }));
 
-    bool fromRight;
+
 
     void DrawReveal(double progress)
     {
         shell.Visibility = progress > 0 || opened ? Visibility.Visible : Visibility.Hidden;
         double edge = 1 - Math.Pow(1 - Math.Min(1, progress * 1.25), 2);
         double visible = Width * edge;
-        shell.Clip = new RectangleGeometry(new Rect(fromRight ? Width - visible : 0, 0, visible, Height));
+        shell.Clip = new RectangleGeometry(new Rect(Width - visible, 0, visible, Height));
         shell.Opacity = Math.Min(1, progress * 4);
         int count = row.Children.Count;
         for (int i = 0; i < count; i++)
         {
             var cell = (Border)row.Children[i];
-            double rank = (fromRight ? count - i - 1 : i) / (double)Math.Max(1, count - 1);
+            double rank = (count - i - 1) / (double)Math.Max(1, count - 1);
             double t = Math.Max(0, Math.Min(1, (progress - rank * .53) / .47));
             double ease = 1 - Math.Pow(1 - t, 3);
             cell.Opacity = ease;
             cell.IsHitTestVisible = opened && ease > .8;
-            double size = .72 + .28 * ease + .055 * Math.Sin(Math.PI * t);
-            double shift = (fromRight ? 1 : -1) * 18 * (1 - ease);
-            ((MatrixTransform)cell.RenderTransform).Matrix = new Matrix(size, 0, 0, size, shift, 0);
+            double shift = 8 * (1 - ease);
+            ((MatrixTransform)cell.RenderTransform).Matrix = new Matrix(1, 0, 0, 1, shift, 0);
         }
     }
 
@@ -507,52 +520,66 @@ class Island : Window
         double target = show ? 1 : 0;
         BeginAnimation(RevealProperty, null);
         SetValue(RevealProperty, target);
-        if (SystemParameters.ClientAreaAnimation && !dragging && current != target)
+        if (SystemParameters.ClientAreaAnimation && current != target)
         {
-            var ms = (show ? 310 : 190) * Math.Abs(target - current);
-            BeginAnimation(RevealProperty, new DoubleAnimation(current, target, TimeSpan.FromMilliseconds(ms))
+            var ms = (show ? 240 : 160) * Math.Abs(target - current);
+            var animation = new DoubleAnimation(current, target, TimeSpan.FromMilliseconds(ms))
             {
                 FillBehavior = FillBehavior.Stop
-            });
+            };
+            if (!show)
+            {
+                animation.Completed += delegate
+                {
+                    if (!opened)
+                    {
+                        Hide();
+                    }
+                };
+            }
+            BeginAnimation(RevealProperty, animation);
             DrawReveal(current);
         }
         else
         {
             DrawReveal(target);
+            if (!show)
+            {
+                Hide();
+            }
         }
     }
 
     void Expand(bool show)
     {
-        away.Reset();
-        dwell.Reset();
         opened = show;
         if (!show)
         {
-            blocked = true;
             AnimateRow(false);
             return;
         }
         var scale = PresentationSource.FromVisual(this).CompositionTarget.TransformToDevice;
-        double slotWidth = button.Width / scale.M11;
+
         Height = button.Height / scale.M22;
         Top = button.Top / scale.M22;
         double x = button.Left / scale.M11;
-        double available = SystemParameters.PrimaryScreenWidth - x - slotWidth;
-        bool reverse = available < 220 && x > available;
-        double space = reverse ? x : available;
-        double slot = Math.Max(32, slotWidth);
+        double space = x;
+        const double slot = 44;
         foreach (FrameworkElement item in row.Children)
         {
             item.Width = slot;
         }
         double desired = row.Children.Count == 0 ? 240 : slot * row.Children.Count;
         double expanded = Math.Min(desired, Math.Max(slot, Math.Floor(space / slot) * slot));
-        fromRight = reverse;
+
         Width = expanded;
-        Left = reverse ? x - expanded : x + slotWidth;
+        Left = x - expanded;
         scroll.Width = expanded;
         scroll.ScrollToLeftEnd();
+        if (!IsVisible)
+        {
+            Show();
+        }
         AnimateRow(true);
         Topmost = false;
         Topmost = true;
@@ -560,8 +587,7 @@ class Island : Window
     void AddGame(Game game)
     {
         var tile = new Border { Width = 24, Height = 24, CornerRadius = new CornerRadius(4),
-            Background = Brushes.SlateGray, Cursor = Cursors.Hand,
-            RenderTransformOrigin = new Point(.5,.5), RenderTransform = new ScaleTransform() };
+            Background = Brushes.SlateGray, Cursor = Cursors.Hand };
         try
         {
             if (game.Icon != null)
@@ -591,18 +617,6 @@ class Island : Window
         };
         System.Windows.Automation.AutomationProperties.SetName(cell, game.Name);
         ToolTipService.SetInitialShowDelay(cell, 500);
-        Action<bool> hover = active =>
-        {
-            cell.Background = active ? new SolidColorBrush(Color.FromArgb(32,255,255,255)) : Brushes.Transparent;
-            var zoom = new DoubleAnimation(active ? 1.14 : 1, TimeSpan.FromMilliseconds(145))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            tile.RenderTransform.BeginAnimation(ScaleTransform.ScaleXProperty, zoom);
-            tile.RenderTransform.BeginAnimation(ScaleTransform.ScaleYProperty, zoom);
-        };
-        cell.MouseEnter += delegate { hover(true); };
-        cell.MouseLeave += delegate { hover(false); };
         BindGame(cell, tile, game);
         cell.MouseLeftButtonUp += delegate
         {
@@ -639,14 +653,6 @@ class Island : Window
     int frame;
     bool refreshing;
 
-    readonly Image indicator = new Image();
-    readonly Window loader = new Window
-    {
-        WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
-        ShowInTaskbar = false, ShowActivated = false, Topmost = true, ResizeMode = ResizeMode.NoResize,
-        Width = 18, Height = 18
-    };
-
     void Spin()
     {
         if (frames.Count == 0)
@@ -671,19 +677,6 @@ class Island : Window
         }
         var current = frames[frame++ % frames.Count];
         tray.Icon = current;
-        if (button.IsEmpty || button.Width <= 0 || !IsLoaded)
-        {
-            return;
-        }
-        var scale = PresentationSource.FromVisual(this).CompositionTarget.TransformToDevice;
-        loader.Left = button.Right / scale.M11 - loader.Width - 2;
-        loader.Top = button.Bottom / scale.M22 - loader.Height - 3;
-        if (!loader.IsVisible)
-        {
-            loader.Show();
-        }
-        indicator.Source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-            current.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
     }
 
     async void RefreshGames(bool manual = false)
@@ -697,7 +690,6 @@ class Island : Window
         {
             if (manual)
             {
-                Locate();
                 Spin();
                 spinner.Start();
             }
@@ -739,64 +731,53 @@ class Island : Window
             if (manual)
             {
                 spinner.Stop();
-                loader.Hide();
                 tray.Icon = original;
             }
         }
     }
 
-    struct RectPixels
-    {
-        public int Left, Top, Right, Bottom;
-    }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern bool GetWindowRect(IntPtr handle, out RectPixels rect);
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     static extern IntPtr FindWindow(string name, string title);
 
-    void Locate()
+    void OpenLibrary()
     {
-        if (looking || (retry.IsRunning && retry.ElapsedMilliseconds < 600))
+        var screen = Forms.Screen.PrimaryScreen;
+        var area = screen.WorkingArea;
+        var cursor = Forms.Cursor.Position;
+        int height = Math.Max(32, screen.Bounds.Bottom - area.Bottom);
+        button = new Rect(Math.Min(area.Right - 240, cursor.X), area.Bottom, 32, height);
+        trayIcon = Rect.Empty;
+        try
         {
-            return;
+            var bar = AutomationElement.FromHandle(FindWindow("Shell_TrayWnd", null));
+            var edge = bar.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.AutomationIdProperty, "SystemTrayIcon"));
+            var icon = bar.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.AutomationIdProperty, "NotifyItemIcon"),
+                new PropertyCondition(AutomationElement.NameProperty, Title)));
+            if (icon != null)
+            {
+                trayIcon = icon.Current.BoundingRectangle;
+            }
+            if (edge != null)
+            {
+                var rect = edge.Current.BoundingRectangle;
+                if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0)
+                {
+                    button = rect;
+                }
+            }
         }
-        looking = true;
-        retry.Restart();
-        System.Threading.ThreadPool.QueueUserWorkItem(delegate
+        catch (ElementNotAvailableException)
         {
-            Rect result = Rect.Empty;
-            try
-            {
-                var bar = AutomationElement.FromHandle(FindWindow("Shell_TrayWnd", null));
-                var match = new PropertyCondition(AutomationElement.AutomationIdProperty,
-                    "Appid: " + Forms.Application.ExecutablePath, PropertyConditionFlags.IgnoreCase);
-                var item = bar.FindFirst(TreeScope.Descendants, match);
-                if (item != null)
-                {
-                    result = item.Current.BoundingRectangle;
-                }
-            }
-            catch (Exception)
-            {
-                // Explorer can recreate the taskbar during the query.
-            }
-            Dispatcher.BeginInvoke(new Action(delegate
-            {
-                looking = false;
-                if (!opened)
-                {
-                    button = result;
-                }
-            }));
-        });
+            // Explorer may be rebuilding the tray.
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            // Use the work area while Explorer is unavailable.
+        }
+        Expand(true);
     }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern IntPtr WindowFromPoint(System.Drawing.Point point);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern int GetWindowLong(IntPtr hwnd, int index);
@@ -804,104 +785,13 @@ class Island : Window
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern int SetWindowLong(IntPtr hwnd, int index, int value);
 
-    bool dragging;
     static readonly System.Threading.EventWaitHandle launch = new System.Threading.EventWaitHandle(
         false, System.Threading.EventResetMode.AutoReset, @"Local\GameIslandOpenLibrary");
-    bool pendingLaunch;
-
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern bool IsWindowVisible(IntPtr handle);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern uint GetWindowThreadProcessId(IntPtr handle, out uint process);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern bool ShowWindowAsync(IntPtr handle, int command);
-
-    bool checkingTip;
-
-    static bool IsButtonPopup(IntPtr handle, IntPtr bar, Rect slot)
-    {
-        RectPixels rect;
-        uint owner, explorer;
-        if (!IsWindowVisible(handle) || !GetWindowRect(handle, out rect) ||
-            rect.Left >= slot.Right || rect.Right <= slot.Left ||
-            rect.Right - rect.Left > slot.Width * 5 || rect.Bottom - rect.Top > slot.Height * 2 ||
-            Math.Abs(rect.Bottom - slot.Top) > slot.Height)
-        {
-            return false;
-        }
-        GetWindowThreadProcessId(handle, out owner);
-        GetWindowThreadProcessId(bar, out explorer);
-        return owner != 0 && owner == explorer;
-    }
-
-    static bool IsIslandTip(IntPtr handle)
-    {
-        try
-        {
-            var popup = AutomationElement.FromHandle(handle);
-            var tooltip = popup.FindFirst(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolTip));
-            return tooltip != null && tooltip.FindFirst(TreeScope.Subtree,
-                new PropertyCondition(AutomationElement.NameProperty, "GameIsland")) != null;
-        }
-        catch (ElementNotAvailableException)
-        {
-            return false;
-        }
-        catch (System.Runtime.InteropServices.COMException)
-        {
-            return false;
-        }
-    }
-
-    async void HideButtonTip(IntPtr bar)
-    {
-        if (checkingTip)
-        {
-            return;
-        }
-        var popup = IntPtr.Zero;
-        while ((popup = FindWindowEx(IntPtr.Zero, popup, "Xaml_WindowedPopupClass", null)) != IntPtr.Zero)
-        {
-            if (!IsButtonPopup(popup, bar, button))
-            {
-                continue;
-            }
-            checkingTip = true;
-            try
-            {
-                var match = await System.Threading.Tasks.Task.Run(() =>
-                {
-                    return IsIslandTip(popup);
-                });
-                var p = Forms.Cursor.Position;
-                if (match && button.Contains(p.X, p.Y) && IsButtonPopup(popup, bar, button))
-                {
-                    ShowWindowAsync(popup, 0);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                // Explorer may destroy the popup while UI Automation is reading it.
-            }
-            finally
-            {
-                checkingTip = false;
-            }
-            return;
-        }
-    }
 
     void Poll()
     {
         if (held != null || pinMenuOpen)
         {
-            away.Reset();
             if (moving && held != null)
             {
                 double x = Mouse.GetPosition(scroll).X;
@@ -913,92 +803,21 @@ class Island : Window
             }
             return;
         }
-        var p = Forms.Cursor.Position;
-        var bar = FindWindow("Shell_TrayWnd", null);
-        RectPixels bounds;
-        if (!GetWindowRect(bar, out bounds) || bounds.Bottom - bounds.Top < 12)
-        {
-            return;
-        }
-        var cursor = new Point(p.X, p.Y);
-        bool down = Forms.Control.MouseButtons != Forms.MouseButtons.None;
-        if (!opened && !down && p.Y >= bounds.Top && p.Y < bounds.Bottom)
-        {
-            Locate();
-        }
-        var target = WindowFromPoint(p);
-        bool over = button.Contains(cursor) && GetAncestor(target, 2) == bar;
-        if (over && !down)
-        {
-            HideButtonTip(bar);
-        }
-        if (down && (over || (opened && !IsMouseOver)))
-        {
-            dragging = true;
-            Expand(false);
-        }
-        if (dragging)
-        {
-            if (!down)
-            {
-                dragging = false;
-                retry.Reset();
-                button = Rect.Empty;
-                Locate();
-            }
-            return;
-        }
         if (launch.WaitOne(0))
         {
-            pendingLaunch = true;
-            retry.Reset();
-            Locate();
+            OpenLibrary();
+            return;
         }
-        if (pendingLaunch && !looking && !down)
+        if (opened && !IsMouseOver && Forms.Control.MouseButtons != Forms.MouseButtons.None)
         {
-            pendingLaunch = false;
-            if (!button.IsEmpty && button.Width > 0)
-            {
-                Expand(true);
-                return;
-            }
-        }
-        if (!over)
-        {
-            blocked = false;
-        }
-        if (opened)
-        {
-            if (over || IsMouseOver || button.Contains(cursor))
-            {
-                away.Reset();
-            }
-            else if (!away.IsRunning)
-            {
-                away.Start();
-            }
-            else if (away.ElapsedMilliseconds >= 330 || down)
+            var p = Forms.Cursor.Position;
+            if (!trayIcon.Contains(p.X, p.Y))
             {
                 Expand(false);
             }
-            return;
-        }
-        if (!over || down || blocked || retry.ElapsedMilliseconds > 850 || looking)
-        {
-            dwell.Reset();
-            return;
-        }
-        var hit = Forms.Screen.PrimaryScreen.Bounds;
-        if (p.Y >= hit.Bottom)
-        {
-            return;
-        }
-        dwell.Start();
-        if (dwell.ElapsedMilliseconds >= 220)
-        {
-            Expand(true);
         }
     }
+
     public Island()
     {
         Title = "Game Island";
@@ -1013,7 +832,8 @@ class Island : Window
         Height = 100;
         Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
         Top = SystemParameters.WorkArea.Bottom - Height;
-        shell.Background = new SolidColorBrush(Color.FromRgb(23,32,54));
+        // Keep the spaces between icons interactive on the layered window.
+        shell.Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
         shell.ClipToBounds = true;
         var grid = new Grid();
         scroll.Content = row;
@@ -1023,6 +843,15 @@ class Island : Window
         caption.VerticalAlignment = VerticalAlignment.Center;
         grid.Children.Add(scroll);
         grid.Children.Add(caption);
+        grid.Children.Add(new Border
+        {
+            Width = 1, Height = 20,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = new SolidColorBrush(Color.FromArgb(76, 255, 255, 255)),
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false
+        });
         scroll.PreviewMouseWheel += (s,e) =>
         {
             scroll.ScrollToHorizontalOffset(scroll.HorizontalOffset - Math.Sign(e.Delta) * 88);
@@ -1039,8 +868,10 @@ class Island : Window
         };
         Loaded += delegate
         {
-            blocked = false;
-            Locate();
+            if (!opened)
+            {
+                Hide();
+            }
         };
         PreviewKeyDown += (sender, e) =>
         {
@@ -1058,13 +889,6 @@ class Island : Window
         tray.Text = Title;
         original = System.Drawing.Icon.ExtractAssociatedIcon(Forms.Application.ExecutablePath);
         tray.Icon = original;
-        loader.SourceInitialized += delegate
-        {
-            var hwnd = new System.Windows.Interop.WindowInteropHelper(loader).Handle;
-            const int extended = -20, transparent = 0x20, toolWindow = 0x80, noActivate = 0x08000000;
-            SetWindowLong(hwnd, extended, GetWindowLong(hwnd, extended) | transparent | toolWindow | noActivate);
-        };
-        loader.Content = indicator;
         spinner.Tick += delegate
         {
             Spin();
@@ -1073,18 +897,27 @@ class Island : Window
         {
             if (e.Button == Forms.MouseButtons.Left)
             {
-                if (button.IsEmpty || button.Width == 0)
+                if (opened)
                 {
-                    button = new Rect(Forms.Cursor.Position.X, Forms.Screen.PrimaryScreen.WorkingArea.Bottom, 40, 44);
+                    Expand(false);
                 }
-                Expand(!opened);
+                else
+                {
+                    OpenLibrary();
+                }
+            }
+        };
+        tray.MouseDown += (sender, e) =>
+        {
+            if (opened && e.Button == Forms.MouseButtons.Right)
+            {
+                Expand(false);
             }
         };
         tray.Visible = true;
         Closed += delegate
         {
             spinner.Stop();
-            loader.Close();
             tray.Dispose();
             original.Dispose();
             foreach (var icon in frames)
